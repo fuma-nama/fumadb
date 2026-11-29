@@ -26,6 +26,7 @@ const mutationArgs = v.object({
       type: v.literal("update"),
       where: v.optional(v.any()),
       set: v.record(v.string(), v.any()),
+      returning: v.optional(v.boolean()),
     }),
     v.object({
       type: v.literal("delete"),
@@ -452,6 +453,11 @@ export function createHandler(options: {
               ctx.db.patch(target._id, applyIncrements(mappedValues, table, target)),
             ),
           );
+
+          if (action.returning) {
+            return await Promise.all(targets.map((target) => ctx.db.get(target._id)));
+          }
+
           return targets.length;
         }
 

@@ -109,6 +109,35 @@ await orm.updateMany("links", {
 
 It works on `integer`, `bigint` and `decimal` columns, in `updateMany` and in the `update` of `upsert`. A negative step decrements, and a null stays null. Use a `bigint` step for `bigint` columns, e.g. `increment(1n)`.
 
+To receive the updated rows, call `forceReturning()` instead of awaiting the query. It resolves to the rows matched by `where`, with their values after the update:
+
+```ts
+const [link] = await orm
+  .updateMany("links", {
+    where: (b) =>
+      b.and(
+        b("id", "=", id),
+        b.or(b.isNull("maxDownloads"), b("downloads", "<", b.ref("maxDownloads"))),
+      ),
+    set: { downloads: increment(1) },
+  })
+  .forceReturning();
+
+if (!link) {
+  // the limit is reached, or no such link
+}
+```
+
+The rows are in no particular order, and it's an empty array when no row matched. Like [`upsert`](#upsert), the query is executed when awaited.
+
+How the rows are obtained depends on the database:
+
+- PostgreSQL, CockroachDB, SQLite and MS SQL Server with Kysely and Drizzle, and PostgreSQL, CockroachDB and SQLite with Prisma (6.2+), return them from the update statement itself. The condition and the rows come from one statement, so a concurrent write can't slip in between: with the example above, no more downloads than the limit land.
+- MySQL with Kysely and Drizzle locks the matched rows, updates them and reads them again in a transaction, with the same guarantee. MongoDB does it in a transaction that conflicts with concurrent writes, and requires a replica set like `transaction()`.
+- Prisma with MySQL, MS SQL Server and MongoDB matches the rows, updates them by id and reads them again in a transaction. The rows are the values this write produced, but `where` is checked before the update: concurrent conditional writes may both land.
+
+With Convex, redeploy your handler to use `forceReturning()`.
+
 ### Upsert
 
 ```ts

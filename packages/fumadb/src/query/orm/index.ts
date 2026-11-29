@@ -28,6 +28,36 @@ export interface SimplifiedCountOptions {
   where?: Condition | undefined;
 }
 
+export interface UpdateManyResult extends BatchResult {
+  /**
+   * The matched rows after the update, only when `returning` is enabled.
+   */
+  rows?: Record<string, unknown>[];
+}
+
+/**
+ * A query that is executed when awaited, `forceReturning()` executes it with a returning clause instead.
+ *
+ * It's lazy so that the adapters know how it will be consumed, and can obtain the rows from the write itself.
+ */
+function createLazyQuery<T, Returned>(
+  execute: () => Promise<T>,
+  executeReturning: () => Promise<Returned>,
+) {
+  let executed: Promise<T> | undefined;
+  let executedReturning: Promise<Returned> | undefined;
+
+  const run = () => (executed ??= execute());
+
+  return {
+    then: ((onfulfilled, onrejected) => run().then(onfulfilled, onrejected)) as Promise<T>["then"],
+    catch: ((onrejected) => run().catch(onrejected)) as Promise<T>["catch"],
+    finally: ((onfinally) => run().finally(onfinally)) as Promise<T>["finally"],
+    [Symbol.toStringTag]: "Promise" as const,
+    forceReturning: () => (executedReturning ??= executeReturning()),
+  };
+}
+
 function isOrderByArray(v: OrderBy | OrderBy[]): v is OrderBy[] {
   return Array.isArray(v) && Array.isArray(v[0]);
 }
@@ -117,14 +147,19 @@ export interface ORMAdapter {
 
   /**
    * Resolve to the number of rows matched by `where`, not only the rows whose values changed.
+   *
+   * When `returning` is enabled, it must also return the matched rows (`rows`) with all columns selected, as the update left them.
+   *
+   * Prefer the database's returning clause (e.g. `RETURNING`/`OUTPUT`) when supported, otherwise match, update and read the rows in a transaction, see `updateManyAndRead()`.
    */
   updateMany: (
     table: AnyTable,
     v: {
       where?: Condition;
       set: Record<string, unknown>;
+      returning?: boolean;
     },
-  ) => Promise<BatchResult>;
+  ) => Promise<UpdateManyResult>;
 
   /**
    * When `returning` is enabled, it must return the created/updated row with all columns selected.
@@ -249,24 +284,16 @@ export function toORM<S extends AnySchema>(adapter: ORMAdapter): AbstractQuery<S
       }
 
       // the query is lazy, so that `forceReturning()` can be handled by adapters natively
-      let executed: Promise<void> | undefined;
-      let executedReturning: Promise<Record<string, unknown>> | undefined;
-
-      const execute = () => (executed ??= run(false).then(() => undefined));
-
-      return {
-        then: (onfulfilled, onrejected) => execute().then(onfulfilled, onrejected),
-        catch: (onrejected) => execute().catch(onrejected),
-        finally: (onfinally) => execute().finally(onfinally),
-        forceReturning() {
-          return (executedReturning ??= run(true).then((result) => {
+      return createLazyQuery(
+        () => run(false).then(() => undefined),
+        () =>
+          run(true).then((result) => {
             if (result === undefined)
               throw new Error("[FumaDB] the database adapter didn't return the upserted row.");
 
             return result;
-          }));
-        },
-      };
+          }),
+      );
     },
     async create(name, values) {
       const table = toTable(name);
@@ -300,14 +327,31 @@ export function toORM<S extends AnySchema>(adapter: ORMAdapter): AbstractQuery<S
 
       return await adapter.findFirst(table, compiledOptions);
     },
-    async updateMany(name, { set, where }) {
-      const table = toTable(name);
-      let conditions = where ? buildCondition(table.columns, where) : undefined;
-      if (conditions === true) conditions = undefined;
-      if (conditions === false) return { count: 0 };
+    updateMany(name, { set, where }) {
+      async function run(returning: boolean): Promise<UpdateManyResult> {
+        const table = toTable(name);
+        let conditions = where ? buildCondition(table.columns, where) : undefined;
+        if (conditions === true) conditions = undefined;
+        if (conditions === false) return returning ? { count: 0, rows: [] } : { count: 0 };
 
-      return write(table, () =>
-        adapter.updateMany(table, { set: normalizeIncrements(table, set), where: conditions }),
+        return write(table, () =>
+          adapter.updateMany(table, {
+            set: normalizeIncrements(table, set),
+            where: conditions,
+            returning,
+          }),
+        );
+      }
+
+      return createLazyQuery(
+        () => run(false),
+        async () => {
+          const { rows } = await run(true);
+          if (rows === undefined)
+            throw new Error("[FumaDB] the database adapter didn't return the updated rows.");
+
+          return rows;
+        },
       );
     },
     async transaction(run) {
