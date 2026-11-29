@@ -12,6 +12,7 @@ import { countAlias, decodeAggregateRow } from "../../query/aggregate";
 import { type SimplifyFindOptions, toORM } from "../../query/orm";
 import { Increment } from "../../query/increment";
 import { createSoftForeignKey } from "../../query/polyfills/foreign-key";
+import { updateManyAndRead } from "../../query/polyfills/returning";
 import { type AnyColumn, type AnySchema, type AnyTable, Column } from "../../schema";
 
 /**
@@ -420,6 +421,9 @@ export function fromMongoDB(
       return result.map((v) => mapResult(v, table));
     },
     async updateMany(table, v) {
+      // MongoDB has no `findAndModify` for several documents
+      if (v.returning) return updateManyAndRead(this, table, v);
+
       const where = v.where ? buildWhere(v.where) : {};
       const set: Record<string, unknown> = {};
       const unset: Record<string, unknown> = {};

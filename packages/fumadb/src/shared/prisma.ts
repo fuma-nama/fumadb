@@ -54,6 +54,14 @@ export type PrismaClient = Record<
       where?: object;
       data: Record<string, unknown>;
     }) => Promise<{ count: number }>;
+
+    /**
+     * Prisma 6.2+, on PostgreSQL, CockroachDB and SQLite.
+     */
+    updateManyAndReturn?: (options: {
+      where?: object;
+      data: Record<string, unknown>;
+    }) => Promise<Record<string, unknown>[]>;
   }
 > & {
   $transaction: <T>(v: (tx: PrismaClient) => T | Promise<T>) => Promise<T>;

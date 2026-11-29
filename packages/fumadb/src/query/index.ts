@@ -121,10 +121,7 @@ export type FindManyOptions<
 /**
  * A pending `upsert` operation, executed when it's awaited.
  */
-export interface UpsertQuery<Row> extends PromiseLike<void> {
-  catch: Promise<void>["catch"];
-  finally: Promise<void>["finally"];
-
+export interface UpsertQuery<Row> extends Promise<void> {
   /**
    * Execute the upsert, and return the created/updated row.
    *
@@ -142,6 +139,25 @@ export interface UpsertQuery<Row> extends PromiseLike<void> {
    * ```
    */
   forceReturning: () => Promise<Row>;
+}
+
+/**
+ * A pending `updateMany` operation, executed when it's awaited.
+ */
+export interface UpdateManyQuery<Row> extends Promise<BatchResult> {
+  /**
+   * Execute the update, and return the matched rows after the update.
+   *
+   * ```ts
+   * const [link] = await orm
+   *   .updateMany("links", {
+   *     where: (b) => b.and(b("id", "=", id), b("downloads", "<", b.ref("maxDownloads"))),
+   *     set: { downloads: increment(1) },
+   *   })
+   *   .forceReturning();
+   * ```
+   */
+  forceReturning: () => Promise<Row[]>;
 }
 
 export interface AbstractQuery<S extends AnySchema> {
@@ -221,9 +237,6 @@ export interface AbstractQuery<S extends AnySchema> {
     v?: FindManyOptions<S["tables"][TableName], Select, JoinOut>,
   ) => Promise<SelectResult<S["tables"][TableName], JoinOut, Select>[]>;
 
-  // not every database supports returning in update/delete, hence they will not be implemented.
-  // TODO: maybe reconsider this in future
-
   /**
    * Upsert a **single row**.
    *
@@ -248,6 +261,8 @@ export interface AbstractQuery<S extends AnySchema> {
   /**
    * Resolves to the number of rows matched by `where`.
    *
+   * The query is executed when awaited, use `.forceReturning()` to receive the updated rows instead.
+   *
    * Note: you cannot update the id of a row, some databases don't support that (including MongoDB).
    */
   updateMany: <TableName extends keyof S["tables"]>(
@@ -256,7 +271,7 @@ export interface AbstractQuery<S extends AnySchema> {
       where?: (eb: ConditionBuilder<S["tables"][TableName]["columns"]>) => Condition | boolean;
       set: TableToUpdateValues<S["tables"][TableName]>;
     },
-  ) => Promise<BatchResult>;
+  ) => UpdateManyQuery<TableToColumnValues<S["tables"][TableName]>>;
 
   createMany: <TableName extends keyof S["tables"]>(
     table: TableName,

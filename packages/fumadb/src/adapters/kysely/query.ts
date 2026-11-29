@@ -3,6 +3,7 @@ import {
   type BinaryOperator,
   type ExpressionBuilder,
   type ExpressionWrapper,
+  type Kysely,
   type SelectQueryBuilder,
   sql,
 } from "kysely";
@@ -395,6 +396,41 @@ export function fromKysely(schema: AnySchema, config: KyselyConfig): AbstractQue
     return records;
   }
 
+  /**
+   * MySQL has no `RETURNING`: lock the matched rows, update them by id and read them again, in one transaction.
+   *
+   * The lock makes sure no concurrent write changes the rows (or whether they match) in between.
+   */
+  function updateManyAndReadMySQL(
+    table: AnyTable,
+    v: { where?: Condition; set: Record<string, unknown> },
+  ) {
+    const id = table.getIdColumn().names.sql;
+
+    async function run(db: Kysely<any>): Promise<Record<string, unknown>[]> {
+      let select = db.selectFrom(table.names.sql).select(id);
+      if (v.where) select = select.where((eb) => buildWhere(v.where!, eb, provider));
+
+      const ids = (await select.forUpdate().execute()).map((row) => row[id]);
+      if (ids.length === 0) return [];
+
+      await db
+        .updateTable(table.names.sql)
+        .set(encodeValues(v.set, table, false))
+        .where(id, "in", ids)
+        .execute();
+
+      return db
+        .selectFrom(table.names.sql)
+        .select(mapSelect(true, table))
+        .where(id, "in", ids)
+        .execute();
+    }
+
+    // join the current transaction
+    return kysely.isTransaction ? run(kysely) : kysely.transaction().execute(run);
+  }
+
   let adapter: ORMAdapter = {
     tables: schema.tables,
     async count(table, { where }) {
@@ -493,8 +529,25 @@ export function fromKysely(schema: AnySchema, config: KyselyConfig): AbstractQue
       if (v.where) {
         query = query.where((eb) => buildWhere(v.where!, eb, provider));
       }
-      const result = await query.executeTakeFirst();
-      return { count: Number(result.numUpdatedRows) };
+
+      if (!v.returning) {
+        const result = await query.executeTakeFirst();
+        return { count: Number(result.numUpdatedRows) };
+      }
+
+      let rows: Record<string, unknown>[];
+
+      if (provider === "mssql") {
+        rows = await query
+          .output(mapSelect(true, table, { tableName: "inserted" }) as any[])
+          .execute();
+      } else if (provider === "mysql") {
+        rows = await updateManyAndReadMySQL(table, v);
+      } else {
+        rows = await query.returning(mapSelect(true, table)).execute();
+      }
+
+      return { count: rows.length, rows: rows.map((row) => decodeResult(row, table)) };
     },
     async upsert(table, { where, update, create, returning }) {
       if (provider === "mssql") {

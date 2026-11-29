@@ -5,6 +5,7 @@ import { type Condition, ConditionType } from "../../query/condition-builder";
 import { Increment } from "../../query/increment";
 import { type SimplifyFindOptions, toORM } from "../../query/orm";
 import { checkForeignKeyOnInsert } from "../../query/polyfills/foreign-key";
+import { updateManyAndRead } from "../../query/polyfills/returning";
 import { type AnyColumn, type AnySchema, type AnyTable, Column } from "../../schema";
 import type * as Prisma from "../../shared/prisma";
 import type { PrismaConfig } from ".";
@@ -214,6 +215,8 @@ export function fromPrisma(
   }
 
   const init = initMongoDB();
+  const supportsUpdateManyAndReturn =
+    provider === "postgresql" || provider === "cockroachdb" || provider === "sqlite";
 
   function createFindOptions(table: AnyTable, v: SimplifyFindOptions<FindManyOptions>) {
     const where = v.where ? buildWhere(v.where, toFieldRef) : undefined;
@@ -339,8 +342,17 @@ export function fromPrisma(
       const model = getPrismaModel(table);
       const where = v.where ? buildWhere(v.where, toFieldRef) : undefined;
 
-      const { count } = await model.updateMany({ where, data: mapValues(table, v.set) });
-      return { count };
+      if (!v.returning) {
+        const { count } = await model.updateMany({ where, data: mapValues(table, v.set) });
+        return { count };
+      }
+
+      // other databases (and older Prisma versions) have no `UPDATE ... RETURNING` for several rows
+      if (!supportsUpdateManyAndReturn || !model.updateManyAndReturn)
+        return updateManyAndRead(this, table, v);
+
+      const rows = await model.updateManyAndReturn({ where, data: mapValues(table, v.set) });
+      return { count: rows.length, rows: rows.map((row) => mapResult(row, table)) };
     },
     async create(table, values) {
       await init;

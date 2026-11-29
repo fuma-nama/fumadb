@@ -147,7 +147,7 @@ export function createTransaction(orm: Omit<ORMAdapter, "transaction">): Transac
         select: [idCol.ormName],
         where: v.where,
       });
-      if (targets.length === 0) return { count: 0 };
+      if (targets.length === 0) return { count: 0, rows: [] };
 
       const result = await orm.updateMany(table, {
         set: v.set,
@@ -157,6 +157,7 @@ export function createTransaction(orm: Omit<ORMAdapter, "transaction">): Transac
           operator: "in",
           b: targets.map((target) => target[idCol.ormName]),
         },
+        returning: v.returning,
       });
 
       const updatedFields = Object.keys(v.set);

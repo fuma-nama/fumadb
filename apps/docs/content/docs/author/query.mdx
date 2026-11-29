@@ -109,6 +109,25 @@ await orm.updateMany("links", {
 
 It works on `integer`, `bigint` and `decimal` columns, in `updateMany` and in the `update` of `upsert`. A negative step decrements, and a null stays null. Use a `bigint` step for `bigint` columns, e.g. `increment(1n)`.
 
+Call `forceReturning()` instead of awaiting the query to receive the matched rows after the update:
+
+```ts
+const [link] = await orm
+  .updateMany("links", {
+    where: (b) =>
+      b.and(
+        b("id", "=", id),
+        b.or(b.isNull("maxDownloads"), b("downloads", "<", b.ref("maxDownloads"))),
+      ),
+    set: { downloads: increment(1) },
+  })
+  .forceReturning();
+
+if (!link) {
+  // the limit is reached, or no such link
+}
+```
+
 ### Upsert
 
 ```ts

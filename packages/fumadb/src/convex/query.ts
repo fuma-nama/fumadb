@@ -81,17 +81,24 @@ export function fromConvex(schema: AnySchema, options: ConvexOptions) {
       return [];
     },
     async updateMany(table, v) {
-      const count = await client.mutation(api.mutationHandler, {
+      const result = await client.mutation(api.mutationHandler, {
         tableName: table.ormName,
         action: {
           type: "update",
           set: serializeUpdateValues(v.set),
           where: v.where ? serializeWhere(v.where) : undefined,
+          // a handler deployed before `returning` rejects unknown arguments, only send it when needed
+          ...(v.returning && { returning: true }),
         },
         secret,
       });
 
-      return { count: count as number };
+      if (v.returning) {
+        const rows = result as Record<string, unknown>[];
+        return { count: rows.length, rows };
+      }
+
+      return { count: result as number };
     },
     async create(table, values) {
       const result = await client.mutation(api.mutationHandler, {
