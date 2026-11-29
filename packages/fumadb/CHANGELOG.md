@@ -1,3 +1,14 @@
+## fumadb@0.9.0
+
+### CLI for Several Libraries
+
+`createCli()` takes several libraries: `createCli({ db: [chat, auth], ... })`. `generate` writes them into one file, and `migrate` migrates each of them.
+
+### Return the Rows of `updateMany()`
+
+- `updateMany()` returns a query with `forceReturning()`, which resolves to the matched rows after the update. Like `upsert()`, the query is lazy: an `updateMany()` that is never awaited doesn't run.
+- Custom `ORMAdapter` implementations receive `returning` in `updateMany()`, and return the rows as `rows`. With Convex, redeploy your handler.
+
 ## fumadb@0.8.0
 
 ### Aggregation
