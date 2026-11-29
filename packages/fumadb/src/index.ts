@@ -8,6 +8,7 @@ import {
   type NameVariantsBuilder,
 } from "./schema/name-variants-builder";
 import type { LibraryConfig } from "./shared/config";
+import { assertSameAdapter } from "./shared/same-adapter";
 
 export * from "./shared/config";
 export { UniqueConstraintError } from "./shared/errors";
@@ -84,12 +85,7 @@ export function generateSchema(
   if (!adapter) throw new Error("[FumaDB] no library to generate.");
   if (!adapter.generateSchema) throw new Error("The adapter doesn't support schema API.");
 
-  for (const { db } of items) {
-    if (db.adapter.name !== adapter.name)
-      throw new Error(
-        `[FumaDB] libraries must use the same adapter, found "${adapter.name}" and "${db.adapter.name}".`,
-      );
-  }
+  assertSameAdapter(items.map(({ db }) => db));
 
   return adapter.generateSchema(
     items.map(({ db, version }) => db.library(version)),
