@@ -35,8 +35,6 @@ The file declares shared code once, like the `pgSchema()` of a [database schema]
 
 Each library is generated at its latest schema version. To pick one, pass `{ db: chatClient, version: "1.0.0" }` instead of the client.
 
-A [CLI](/docs/author/setup#multiple-libraries) created for several libraries runs this for you with its `generate` command.
-
 <Callout type="warning" title="Unique Names">
 
 The libraries must use the same adapter, and their table names must be unique. Rename conflicting tables with the [Name Variants API](/docs/consumer/overriding-names).

@@ -158,27 +158,10 @@ The content of `postinstall` command is up to you (e.g. printing a notification)
 
 #### Multiple Libraries
 
-To run several libraries with one CLI, pass them as an array:
+Pass several libraries to handle them with one CLI:
 
-```ts title="cli.ts"
-import { type InferFumaDB } from "fumadb";
-import { createCli } from "fumadb/cli";
-import { type AuthDB } from "./auth";
-import { type ChatDB } from "./db";
-
-export function run(chat: InferFumaDB<typeof ChatDB>, auth: InferFumaDB<typeof AuthDB>) {
-  const { main } = createCli({
-    db: [chat, auth],
-    command: "my-app",
-    version: "1.0.0",
-  });
-
-  return main();
-}
+```ts
+createCli({ db: [chat, auth], command: "my-app", version: "1.0.0" });
 ```
 
-The libraries are handled in the given order:
-
-- `generate` writes all of them into one file, so they must use the same adapter. With Prisma and Drizzle, it generates the schema like [`generateSchema()`](/docs/consumer/generating-schema#multiple-libraries) does, and the default output path is named after `command`. With Kysely and TypeORM, it writes the SQL of each library one after another.
-- `migrate`, `migrate:up` and `migrate:down` migrate each library, one after another. When one fails, the libraries before it stay migrated: run `migrate` with the versions again to continue, as `migrate:up` and `migrate:down` would move them one more version. `migrate:up` and `migrate:down` exit with a failure only when no library could move.
-- The `[version]` argument is `latest` for every library, or one version for each library in the given order: `generate 1.0.0 latest`. Without it, the CLI asks for the version of each library.
+Version arguments take one version for every library, or one for each: `generate 1.0.0 latest`.
