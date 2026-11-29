@@ -8,7 +8,7 @@ import type { ORMAdapter, UpdateManyResult } from "../orm";
  * It matches the ids of the rows, updates them by id and reads them again, in one transaction.
  */
 export function updateManyAndRead(
-  orm: ORMAdapter,
+  orm: Pick<ORMAdapter, "transaction">,
   table: AnyTable,
   v: {
     where?: Condition;

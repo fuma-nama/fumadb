@@ -146,12 +146,7 @@ export interface UpsertQuery<Row> extends Promise<void> {
  */
 export interface UpdateManyQuery<Row> extends Promise<BatchResult> {
   /**
-   * Execute the update, and return the rows matched by `where` with their values after the update, in no particular order. It's an empty array when no row matched.
-   *
-   * Databases that support returning the affected rows (e.g. PostgreSQL, SQLite and MS SQL Server) obtain them
-   * from the write itself, others match the rows, update them and read them again in a transaction.
-   *
-   * Use it instead of awaiting the query: awaiting it and calling it executes the update twice.
+   * Execute the update, and return the matched rows after the update.
    *
    * ```ts
    * const [link] = await orm

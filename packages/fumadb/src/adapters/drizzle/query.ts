@@ -470,33 +470,33 @@ export function fromDrizzle(
 
   /**
    * MySQL has no `RETURNING`: lock the matched rows, update them by id and read them again, in one transaction.
-   *
-   * The lock makes sure no concurrent write changes the rows (or whether they match) in between.
    */
   function updateManyAndReadMySQL(
     table: AnyTable,
-    drizzleTable: TableType,
     set: Record<string, unknown>,
     where: Drizzle.SQL | undefined,
   ): Promise<Record<string, unknown>[]> {
+    const drizzleTable = toDrizzle(table);
     const idColumn = drizzleTable[table.getIdColumn().names.drizzle];
 
     async function run(tx: DBType) {
-      let select = tx.select({ id: idColumn }).from(drizzleTable);
-      if (where) select = select.where(where);
+      const matched = await tx
+        .select({ id: idColumn })
+        .from(drizzleTable)
+        .where(where)
+        .for("update");
+      if (matched.length === 0) return [];
 
-      const ids = (await select.for("update")).map((row: { id: unknown }) => row.id);
-      if (ids.length === 0) return [];
-
-      const matched = Drizzle.inArray(idColumn, ids);
-      await tx.update(drizzleTable).set(set).where(matched);
-      return await tx.select().from(drizzleTable).where(matched);
+      const byId = Drizzle.inArray(
+        idColumn,
+        matched.map((row: { id: unknown }) => row.id),
+      );
+      await tx.update(drizzleTable).set(set).where(byId);
+      return tx.select().from(drizzleTable).where(byId);
     }
 
     // join the current transaction
-    if (isTransaction) return run(db);
-
-    return db.transaction((tx) => run(tx as DBType));
+    return isTransaction ? run(db) : db.transaction((tx) => run(tx as DBType));
   }
 
   let adapter: ORMAdapter = {
@@ -625,26 +625,14 @@ export function fromDrizzle(
       const drizzleTable = toDrizzle(table);
       const set = mapValues(v.set, table, drizzleTable);
       const where = v.where ? buildWhere(toDrizzleColumn, v.where) : undefined;
+      const query = db.update(drizzleTable).set(set).where(where);
 
-      let query = db.update(drizzleTable).set(set);
-
-      if (!v.returning) {
-        if (where) query = query.where(where);
-
-        return toBatchResult(await query);
-      }
+      if (!v.returning) return toBatchResult(await query);
 
       let rows: Record<string, unknown>[];
-
-      if (provider === "mysql") {
-        rows = await updateManyAndReadMySQL(table, drizzleTable, set, where);
-      } else {
-        // MSSQL returns the updated rows with `output`
-        query = provider === "mssql" ? query.output() : query.returning();
-        if (where) query = query.where(where);
-
-        rows = await query;
-      }
+      if (provider === "mysql") rows = await updateManyAndReadMySQL(table, set, where);
+      else if (provider === "mssql") rows = await query.output();
+      else rows = await query.returning();
 
       return { count: rows.length, rows: rows.map((row) => mapQueryResult(table, row)) };
     },

@@ -12,6 +12,7 @@ import { countAlias, decodeAggregateRow } from "../../query/aggregate";
 import { type SimplifyFindOptions, toORM } from "../../query/orm";
 import { Increment } from "../../query/increment";
 import { createSoftForeignKey } from "../../query/polyfills/foreign-key";
+import { updateManyAndRead } from "../../query/polyfills/returning";
 import { type AnyColumn, type AnySchema, type AnyTable, Column } from "../../schema";
 
 /**
@@ -420,6 +421,9 @@ export function fromMongoDB(
       return result.map((v) => mapResult(v, table));
     },
     async updateMany(table, v) {
+      // MongoDB has no `findAndModify` for several documents
+      if (v.returning) return updateManyAndRead(this, table, v);
+
       const where = v.where ? buildWhere(v.where) : {};
       const set: Record<string, unknown> = {};
       const unset: Record<string, unknown> = {};
@@ -459,43 +463,11 @@ export function fromMongoDB(
         update = [{ $set: stage }];
       }
 
-      const collection = db.collection(table.names.mongodb);
+      const { matchedCount } = await db.collection(table.names.mongodb).updateMany(where, update, {
+        session,
+      });
 
-      if (!v.returning) {
-        const { matchedCount } = await collection.updateMany(where, update, { session });
-
-        return { count: matchedCount };
-      }
-
-      // MongoDB has no `findAndModify` for several documents: match, update and read them in a transaction,
-      // a concurrent write to the matched documents conflicts with it and the transaction is retried
-      const id = table.getIdColumn().names.mongodb;
-
-      async function run(active: ClientSession) {
-        const matched = await collection
-          .find(where, { projection: { [id]: 1 }, session: active })
-          .toArray();
-        if (matched.length === 0) return { count: 0, rows: [] };
-
-        const byId = { [id]: { $in: matched.map((doc) => doc[id]) } };
-        await collection.updateMany(byId, update, { session: active });
-
-        const docs = await collection
-          .find(byId, { projection: mapProjection(true, table), session: active })
-          .toArray();
-        return { count: docs.length, rows: docs.map((doc) => mapResult(doc, table)) };
-      }
-
-      // join the current transaction
-      if (session) return run(session);
-
-      const child = client.startSession();
-
-      try {
-        return await child.withTransaction(() => run(child));
-      } finally {
-        await child.endSession();
-      }
+      return { count: matchedCount };
     },
     async create(table, values) {
       const collection = db.collection(table.names.mongodb);

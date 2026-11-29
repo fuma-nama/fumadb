@@ -92,9 +92,6 @@ async function foreignKeyOnUpdate(
     items: [],
   };
 
-  const updated = key.referencedColumns.some((col) => set[col.ormName] !== undefined);
-  if (!updated) return;
-
   // build filters to filter affected rows
   for (const target of targets) {
     const condition: Condition = {
@@ -180,16 +177,15 @@ export function createSoftForeignKey(
   return {
     ...orm,
     async updateMany(table, { set, where, returning }) {
-      // updating other columns doesn't affect the foreign keys, a single statement is also atomic
+      // only the foreign keys referencing an updated column are affected
       const foreignKeys = childForeignKeys
         .get(table.ormName)
         ?.filter((key) => key.referencedColumns.some((col) => set[col.ormName] !== undefined));
-      if (!foreignKeys || foreignKeys.length === 0)
-        return orm.updateMany(table, { set, where, returning });
+      if (!foreignKeys?.length) return orm.updateMany(table, { set, where, returning });
 
       const idColumnName = table.getIdColumn().ormName;
       const targets = await orm.findMany(table, { select: true, where });
-      if (targets.length === 0) return returning ? { count: 0, rows: [] } : { count: 0 };
+      if (targets.length === 0) return { count: 0, rows: [] };
 
       return orm.transaction(async (tx) => {
         for (const key of foreignKeys) {

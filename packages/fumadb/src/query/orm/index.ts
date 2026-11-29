@@ -148,9 +148,7 @@ export interface ORMAdapter {
   /**
    * Resolve to the number of rows matched by `where`, not only the rows whose values changed.
    *
-   * When `returning` is enabled, it must also return the matched rows (`rows`) with all columns selected, as the update left them.
-   *
-   * Prefer the database's returning clause (e.g. `RETURNING`/`OUTPUT`) when supported, otherwise match, update and read the rows in a transaction, see `updateManyAndRead()`.
+   * When `returning` is enabled, it must also return the matched rows (`rows`) after the update, with all columns selected.
    */
   updateMany: (
     table: AnyTable,
@@ -332,7 +330,7 @@ export function toORM<S extends AnySchema>(adapter: ORMAdapter): AbstractQuery<S
         const table = toTable(name);
         let conditions = where ? buildCondition(table.columns, where) : undefined;
         if (conditions === true) conditions = undefined;
-        if (conditions === false) return returning ? { count: 0, rows: [] } : { count: 0 };
+        if (conditions === false) return { count: 0, rows: [] };
 
         return write(table, () =>
           adapter.updateMany(table, {
@@ -344,7 +342,7 @@ export function toORM<S extends AnySchema>(adapter: ORMAdapter): AbstractQuery<S
       }
 
       return createLazyQuery(
-        () => run(false),
+        () => run(false).then(({ count }) => ({ count })),
         async () => {
           const { rows } = await run(true);
           if (rows === undefined)
