@@ -155,3 +155,13 @@ In your library:
 The content of `postinstall` command is up to you (e.g. printing a notification).
 
 </Callout>
+
+#### Multiple Libraries
+
+Pass several libraries to handle them with one CLI:
+
+```ts
+createCli({ db: [chat, auth], command: "my-app", version: "1.0.0" });
+```
+
+Version arguments take one version for every library, or one for each: `generate 1.0.0 latest`.
