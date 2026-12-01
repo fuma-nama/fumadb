@@ -54,11 +54,8 @@ const expiresAt = new Date("2030-01-02T03:04:05.000Z");
 
 /**
  * `updateMany().forceReturning()` returns the rows matched by the update, as the update left them.
- *
- * @param atomic - whether the `where` condition is checked atomically with the update, it is not
- * on Prisma with MySQL, which matches the rows first (see the docs)
  */
-async function run(orm: AbstractQuery<typeof v1>, atomic = true) {
+async function run(orm: AbstractQuery<typeof v1>) {
   await orm.createMany("links", [
     {
       id: "a",
@@ -192,17 +189,15 @@ async function run(orm: AbstractQuery<typeof v1>, atomic = true) {
   expect(await limited("c")).toEqual([]);
   expect((await get("a"))!.downloads).toBe(2);
 
-  if (atomic) {
-    // ten callers and three downloads left: exactly three of them land
-    await orm.updateMany("links", {
-      where: (b) => b("id", "=", "c"),
-      set: { downloads: 0, maxDownloads: 3 },
-    });
-    const results = await Promise.all(Array.from({ length: 10 }, () => limited("c")));
+  // ten callers and three downloads left: exactly three of them land
+  await orm.updateMany("links", {
+    where: (b) => b("id", "=", "c"),
+    set: { downloads: 0, maxDownloads: 3 },
+  });
+  const results = await Promise.all(Array.from({ length: 10 }, () => limited("c")));
 
-    expect(results.filter((rows) => rows.length > 0)).toHaveLength(3);
-    expect((await get("c"))!.downloads).toBe(3);
-  }
+  expect(results.filter((rows) => rows.length > 0)).toHaveLength(3);
+  expect((await get("c"))!.downloads).toBe(3);
 
   // each concurrent write receives the value its own update produced
   await orm.create("clicks", { id: "counter", slug: "a", hits: 0 });
@@ -265,13 +260,41 @@ async function run(orm: AbstractQuery<typeof v1>, atomic = true) {
     (await orm.findMany("clicks", { orderBy: ["id", "asc"] })).map((click) => click.slug),
   ).toEqual(["renamed", "b"]);
 
+  // Two callers try to rename the same referenced key. Only the winner may cascade.
+  const claims = await Promise.all(
+    ["first", "second"].map((slug) =>
+      orm
+        .updateMany("links", { where: (b) => b("slug", "=", "renamed"), set: { slug } })
+        .forceReturning(),
+    ),
+  );
+  const winners = claims.flat();
+  expect(winners).toHaveLength(1);
+  const winner = winners[0]!.slug;
+  expect((await get("a"))!.slug).toBe(winner);
+  expect((await orm.findFirst("clicks", { where: (b) => b("id", "=", "1") }))!.slug).toBe(winner);
+
+  await expect(
+    orm.transaction(async (tx) => {
+      await tx.updateMany("links", {
+        where: (b) => b("slug", "=", winner),
+        set: { slug: "rolled-back" },
+      });
+      expect((await tx.findFirst("clicks", { where: (b) => b("id", "=", "1") }))!.slug).toBe(
+        "rolled-back",
+      );
+      throw new Error("rollback");
+    }),
+  ).rejects.toThrow("rollback");
+
   // failures are still errors, and change nothing
   await expect(
     orm
       .updateMany("links", { where: (b) => b("id", "=", "a"), set: { slug: "b" } })
       .forceReturning(),
   ).rejects.toBeInstanceOf(UniqueConstraintError);
-  expect((await get("a"))!.slug).toBe("renamed");
+  expect((await get("a"))!.slug).toBe(winner);
+  expect((await orm.findFirst("clicks", { where: (b) => b("id", "=", "1") }))!.slug).toBe(winner);
 }
 
 test.each(kyselyTests)(
@@ -294,9 +317,7 @@ test.each(kyselyTests)(
 );
 
 // MSSQL, MongoDB (and Drizzle on MSSQL) always use soft foreign keys, covered by the tests of their own
-test.each(
-  kyselyTests.filter((item) => item.provider === "postgresql" || item.provider === "mysql"),
-)(
+test.each(kyselyTests.filter((item) => ["postgresql", "mysql", "sqlite"].includes(item.provider)))(
   "updateMany forceReturning kysely with soft foreign keys ($provider)",
   { timeout: Infinity },
   async (item) => {
@@ -329,7 +350,7 @@ test.each(prismaTests)(
   async (item) => {
     const client = await initPrismaClient(myDB, "1.0.0", item.provider);
 
-    await run(client.orm("1.0.0"), item.provider !== "mysql");
+    await run(client.orm("1.0.0"));
   },
 );
 

@@ -3,7 +3,7 @@ import type { ApiFromModules } from "convex/server";
 import type { createHandler } from "./index";
 import { type ORMAdapter, toORM } from "../query/orm";
 import { createTransaction } from "../query/polyfills/transaction";
-import type { AnySchema } from "../schema";
+import type { AnySchema, AnyTable } from "../schema";
 import { serializeSelect, serializeUpdateValues, serializeWhere } from "./serialize";
 
 interface ConvexOptions {
@@ -18,6 +18,63 @@ export function fromConvex(schema: AnySchema, options: ConvexOptions) {
   const api = generatedAPI as ApiFromModules<{
     handler: ReturnType<typeof createHandler>;
   }>["handler"];
+
+  async function updateMany(
+    table: AnyTable,
+    v: Parameters<ORMAdapter["updateMany"]>[1],
+    before?: Record<string, unknown>[],
+  ) {
+    let result = await client.mutation(api.mutationHandler, {
+      tableName: table.ormName,
+      action: {
+        type: "update",
+        set: serializeUpdateValues(v.set),
+        ...(before && { captureBefore: true }),
+        where: v.where ? serializeWhere(v.where) : undefined,
+        // a handler deployed before `returning` rejects unknown arguments, only send it when needed
+        ...(v.returning && { returning: true }),
+      },
+      secret,
+    });
+
+    if (before) {
+      const captured = result as {
+        before: Record<string, unknown>[];
+        rows: Record<string, unknown>[];
+      };
+      for (const row of captured.before) before.push(row);
+      result = v.returning ? captured.rows : captured.before.length;
+    }
+    if (v.returning) {
+      const rows = result as Record<string, unknown>[];
+      return { count: rows.length, rows };
+    }
+
+    return { count: result as number };
+  }
+
+  async function deleteMany(
+    table: AnyTable,
+    v: Parameters<ORMAdapter["deleteMany"]>[1],
+    before?: Record<string, unknown>[],
+  ) {
+    const count = await client.mutation(api.mutationHandler, {
+      tableName: table.ormName,
+      action: {
+        type: "delete",
+        ...(before && { captureBefore: true }),
+        where: v.where ? serializeWhere(v.where) : undefined,
+      },
+      secret,
+    });
+
+    if (before) {
+      const deleted = count as Record<string, unknown>[];
+      for (const row of deleted) before.push(row);
+      return { count: deleted.length };
+    }
+    return { count: count as number };
+  }
 
   const adapter: Omit<ORMAdapter, "transaction"> = {
     tables: schema.tables,
@@ -80,26 +137,7 @@ export function fromConvex(schema: AnySchema, options: ConvexOptions) {
       if (Array.isArray(result)) return result as Record<string, unknown>[];
       return [];
     },
-    async updateMany(table, v) {
-      const result = await client.mutation(api.mutationHandler, {
-        tableName: table.ormName,
-        action: {
-          type: "update",
-          set: serializeUpdateValues(v.set),
-          where: v.where ? serializeWhere(v.where) : undefined,
-          // a handler deployed before `returning` rejects unknown arguments, only send it when needed
-          ...(v.returning && { returning: true }),
-        },
-        secret,
-      });
-
-      if (v.returning) {
-        const rows = result as Record<string, unknown>[];
-        return { count: rows.length, rows };
-      }
-
-      return { count: result as number };
-    },
+    updateMany,
     async create(table, values) {
       const result = await client.mutation(api.mutationHandler, {
         tableName: table.ormName,
@@ -130,18 +168,7 @@ export function fromConvex(schema: AnySchema, options: ConvexOptions) {
         _id: result[idColumn.ormName],
       }));
     },
-    async deleteMany(table, v) {
-      const count = await client.mutation(api.mutationHandler, {
-        tableName: table.ormName,
-        action: {
-          type: "delete",
-          where: v.where ? serializeWhere(v.where) : undefined,
-        },
-        secret,
-      });
-
-      return { count: count as number };
-    },
+    deleteMany,
     async upsert(table, v) {
       const result = await client.mutation(api.mutationHandler, {
         tableName: table.ormName,
@@ -168,7 +195,7 @@ export function fromConvex(schema: AnySchema, options: ConvexOptions) {
       // It is deliberately not applied to `adapter` itself: it overrides `upsert`
       // with a rollback-aware (but non-atomic) polyfill, and outside of a
       // transaction we want the handler's atomic upsert instead.
-      const ctx = createTransaction(adapter);
+      const ctx = createTransaction(adapter, { updateMany, deleteMany });
 
       try {
         return await run(toORM(ctx));

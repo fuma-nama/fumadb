@@ -12,7 +12,6 @@ enum ActionType {
 type Action =
   | {
       type: ActionType.Delete;
-      id: unknown;
       table: AnyTable;
       values: Record<string, unknown>;
     }
@@ -43,7 +42,14 @@ type TransactionQuery = ORMAdapter & {
  * It works by reverting your operations when rollback, and during the process concurrent requests may conflict, hence it can be dangerous.
  *
  */
-export function createTransaction(orm: Omit<ORMAdapter, "transaction">): TransactionQuery {
+export function createTransaction(
+  orm: Omit<ORMAdapter, "transaction">,
+  writes: {
+    [K in "updateMany" | "deleteMany"]: (
+      ...args: [...Parameters<ORMAdapter[K]>, before: Record<string, unknown>[]]
+    ) => ReturnType<ORMAdapter[K]>;
+  },
+): TransactionQuery {
   const stack: Action[] = [];
 
   return {
@@ -114,26 +120,12 @@ export function createTransaction(orm: Omit<ORMAdapter, "transaction">): Transac
       return result;
     },
     async deleteMany(table, v) {
-      const idCol = table.getIdColumn();
-      const targets = await orm.findMany(table, {
-        select: [idCol.ormName],
-        where: v.where,
-      });
-      if (targets.length === 0) return { count: 0 };
-
-      const result = await orm.deleteMany(table, {
-        where: {
-          type: ConditionType.Compare,
-          a: idCol,
-          operator: "in",
-          b: targets.map((target) => target[idCol.ormName]),
-        },
-      });
+      const targets: Record<string, unknown>[] = [];
+      const result = await writes.deleteMany(table, v, targets);
 
       for (const target of targets) {
         stack.push({
           type: ActionType.Delete,
-          id: idCol,
           values: target,
           table,
         });
@@ -143,28 +135,14 @@ export function createTransaction(orm: Omit<ORMAdapter, "transaction">): Transac
     },
     async updateMany(table, v) {
       const idCol = table.getIdColumn();
-      const targets = await orm.findMany(table, {
-        select: [idCol.ormName],
-        where: v.where,
-      });
-      if (targets.length === 0) return { count: 0, rows: [] };
-
-      const result = await orm.updateMany(table, {
-        set: v.set,
-        where: {
-          type: ConditionType.Compare,
-          a: idCol,
-          operator: "in",
-          b: targets.map((target) => target[idCol.ormName]),
-        },
-        returning: v.returning,
-      });
+      const targets: Record<string, unknown>[] = [];
+      const result = await writes.updateMany(table, v, targets);
 
       const updatedFields = Object.keys(v.set);
       for (const target of targets) {
         stack.push({
           type: ActionType.Update,
-          id: idCol,
+          id: target[idCol.ormName],
           beforeUpdate: target,
           table,
           updatedFields,
@@ -203,7 +181,7 @@ export function createTransaction(orm: Omit<ORMAdapter, "transaction">): Transac
       if (v.returning) return (await orm.findFirst(table, { select: true, where })) ?? undefined;
     },
     async transaction(run) {
-      const ctx = createTransaction(this);
+      const ctx = createTransaction(orm, writes);
 
       try {
         const result = await run(toORM(ctx));

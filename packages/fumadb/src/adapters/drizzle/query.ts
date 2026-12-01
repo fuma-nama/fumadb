@@ -709,6 +709,20 @@ export function fromDrizzle(
   if (provider === "mssql")
     adapter = createSoftForeignKey(schema, {
       ...adapter,
+      inTransaction: isTransaction,
+      async findWriteTargets(table, where) {
+        const fields = Object.fromEntries(
+          Object.values(table.columns).map((col) => {
+            const field = toDrizzleColumn(col);
+            return [col.names.drizzle, Drizzle.sql`${field}`.mapWith(field)];
+          }),
+        );
+        const rows = await db
+          .select(fields)
+          .from(Drizzle.sql`${toDrizzle(table)} with (updlock)`)
+          .where(where ? buildWhere(toDrizzleColumn, where) : undefined);
+        return rows.map((row: Record<string, unknown>) => mapQueryResult(table, row));
+      },
       generateInsertValuesDefault(table, values) {
         const result: Record<string, unknown> = {};
 

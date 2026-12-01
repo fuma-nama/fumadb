@@ -5,7 +5,7 @@ import type { ORMAdapter, UpdateManyResult } from "../orm";
 /**
  * `updateMany()` that returns the updated rows, for databases without a returning clause for several rows.
  *
- * It matches the ids of the rows, updates them by id and reads them again, in one transaction.
+ * Each write rechecks the condition so we can read back only the rows it matched.
  */
 export function updateManyAndRead(
   orm: Pick<ORMAdapter, "transaction">,
@@ -21,17 +21,22 @@ export function updateManyAndRead(
       select: [idColumn.ormName],
       where: v.where,
     });
-    if (targets.length === 0) return { count: 0, rows: [] };
+    const updatedIds: unknown[] = [];
+    for (const target of targets) {
+      const id = target[idColumn.ormName];
+      const byId: Condition = { type: ConditionType.Compare, a: idColumn, operator: "=", b: id };
+      const { count } = await tx.updateMany(table, {
+        set: v.set,
+        where: v.where ? { type: ConditionType.And, items: [byId, v.where] } : byId,
+      });
+      if (count > 0) updatedIds.push(id);
+    }
+    if (updatedIds.length === 0) return { count: 0, rows: [] };
 
-    const where: Condition = {
-      type: ConditionType.Compare,
-      a: idColumn,
-      operator: "in",
-      b: targets.map((target) => target[idColumn.ormName]),
-    };
-
-    await tx.updateMany(table, { set: v.set, where });
-    const rows = await tx.findMany(table, { select: true, where });
+    const rows = await tx.findMany(table, {
+      select: true,
+      where: { type: ConditionType.Compare, a: idColumn, operator: "in", b: updatedIds },
+    });
     return { count: rows.length, rows };
   });
 }

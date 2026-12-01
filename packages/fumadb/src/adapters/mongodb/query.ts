@@ -12,7 +12,6 @@ import { countAlias, decodeAggregateRow } from "../../query/aggregate";
 import { type SimplifyFindOptions, toORM } from "../../query/orm";
 import { Increment } from "../../query/increment";
 import { createSoftForeignKey } from "../../query/polyfills/foreign-key";
-import { updateManyAndRead } from "../../query/polyfills/returning";
 import { type AnyColumn, type AnySchema, type AnyTable, Column } from "../../schema";
 
 /**
@@ -341,6 +340,7 @@ export function fromMongoDB(
   }
 
   const orm = createSoftForeignKey(schema, {
+    inTransaction: !!session,
     generateInsertValuesDefault(table, values) {
       const out: Record<string, unknown> = {};
 
@@ -422,7 +422,26 @@ export function fromMongoDB(
     },
     async updateMany(table, v) {
       // MongoDB has no `findAndModify` for several documents
-      if (v.returning) return updateManyAndRead(this, table, v);
+      if (v.returning) {
+        return this.transaction(async ({ internal: tx }) => {
+          const id = table.getIdColumn();
+          const targets = await tx.findMany(table, { select: [id.ormName], where: v.where });
+          if (targets.length === 0) return { count: 0, rows: [] };
+
+          // The transaction snapshot keeps the targets stable, so one bulk write suffices.
+          const { count } = await tx.updateMany(table, { set: v.set, where: v.where });
+          const rows = await tx.findMany(table, {
+            select: true,
+            where: {
+              type: ConditionType.Compare,
+              a: id,
+              operator: "in",
+              b: targets.map((row) => row[id.ormName]),
+            },
+          });
+          return { count, rows };
+        });
+      }
 
       const where = v.where ? buildWhere(v.where) : {};
       const set: Record<string, unknown> = {};

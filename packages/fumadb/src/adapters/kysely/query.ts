@@ -648,6 +648,20 @@ export function fromKysely(schema: AnySchema, config: KyselyConfig): AbstractQue
   if (relationMode === "fumadb")
     adapter = createSoftForeignKey(schema, {
       ...adapter,
+      inTransaction: kysely.isTransaction,
+      async findWriteTargets(table, where) {
+        const name: string = table.names.sql;
+        const source =
+          provider === "mssql"
+            ? sql.table(name).as<string>(sql`${sql.id(name)} with (updlock)`)
+            : name;
+        let query: SelectQueryBuilder<any, string, {}> = kysely.selectFrom(source);
+        if (where) query = query.where((eb) => buildWhere(where, eb, provider));
+        if (provider !== "sqlite" && provider !== "mssql") query = query.forUpdate();
+        return (await query.select(mapSelect(true, table)).execute()).map((row) =>
+          decodeResult(row, table),
+        );
+      },
       generateInsertValuesDefault(table, values) {
         const result: Record<string, unknown> = {};
 

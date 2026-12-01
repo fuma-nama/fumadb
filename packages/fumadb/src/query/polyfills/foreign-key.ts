@@ -145,9 +145,14 @@ async function foreignKeyOnUpdate(
 export function createSoftForeignKey(
   schema: AnySchema,
   {
+    inTransaction,
+    findWriteTargets,
     generateInsertValuesDefault,
     ...orm
   }: Omit<ORMAdapter, "upsert"> & {
+    inTransaction: boolean;
+    /** Read and lock the parent rows until the transaction finishes. */
+    findWriteTargets?: (table: AnyTable, where?: Condition) => Promise<Record<string, unknown>[]>;
     /**
      * Soft foreign key requires generating default values for insert ahead of time.
      *
@@ -174,6 +179,10 @@ export function createSoftForeignKey(
 
   if (!orm.transaction) throw new Error("native `transaction` required for soft foreign key.");
 
+  // MongoDB uses its transaction snapshot and retries conflicting writes.
+  const readTargets =
+    findWriteTargets ?? ((table, where) => orm.findMany(table, { select: true, where }));
+
   return {
     ...orm,
     async updateMany(table, { set, where, returning }) {
@@ -183,26 +192,26 @@ export function createSoftForeignKey(
         ?.filter((key) => key.referencedColumns.some((col) => set[col.ormName] !== undefined));
       if (!foreignKeys?.length) return orm.updateMany(table, { set, where, returning });
 
-      const idColumnName = table.getIdColumn().ormName;
-      const targets = await orm.findMany(table, { select: true, where });
+      if (!inTransaction)
+        return orm.transaction((tx) => tx.internal.updateMany(table, { set, where, returning }));
+
+      const targets = await readTargets(table, where);
       if (targets.length === 0) return { count: 0, rows: [] };
+      for (const key of foreignKeys) {
+        await foreignKeyOnUpdate(this, key, set, targets);
+      }
 
-      return orm.transaction(async (tx) => {
-        for (const key of foreignKeys) {
-          await foreignKeyOnUpdate(tx.internal, key, set, targets);
-        }
-
-        return orm.updateMany(table, {
-          set,
-          where: {
-            type: ConditionType.Compare,
-            a: table.columns[idColumnName],
-            operator: "in",
-            b: targets.map((target) => target[idColumnName]),
-          },
-          returning,
-        });
-      });
+      const id = table.getIdColumn();
+      const byId: Condition = {
+        type: ConditionType.Compare,
+        a: id,
+        operator: "in",
+        b: targets.map((row) => row[id.ormName]),
+      };
+      const result = await orm.updateMany(table, { set, where: byId });
+      if (!returning) return result;
+      const rows = await readTargets(table, byId);
+      return { count: rows.length, rows };
     },
     // ignore original `upsert` so we can re-use our logic
     async upsert(table, v) {
@@ -251,10 +260,8 @@ export function createSoftForeignKey(
     async deleteMany(table, v) {
       const foreignKeys = childForeignKeys.get(table.ormName);
       if (!foreignKeys) return orm.deleteMany(table, v);
-      const targets = await orm.findMany(table, {
-        select: true,
-        where: v.where,
-      });
+      if (!inTransaction) return orm.transaction((tx) => tx.internal.deleteMany(table, v));
+      const targets = await readTargets(table, v.where);
       if (targets.length === 0) return { count: 0 };
 
       for (const key of foreignKeys) {

@@ -27,9 +27,11 @@ const mutationArgs = v.object({
       where: v.optional(v.any()),
       set: v.record(v.string(), v.any()),
       returning: v.optional(v.boolean()),
+      captureBefore: v.optional(v.boolean()),
     }),
     v.object({
       type: v.literal("delete"),
+      captureBefore: v.optional(v.boolean()),
       where: v.optional(v.any()),
     }),
     v.object({
@@ -454,11 +456,11 @@ export function createHandler(options: {
             ),
           );
 
-          if (action.returning) {
-            return await Promise.all(targets.map((target) => ctx.db.get(target._id)));
-          }
-
-          return targets.length;
+          const rows = action.returning
+            ? await Promise.all(targets.map((target) => ctx.db.get(target._id)))
+            : undefined;
+          if (action.captureBefore) return { before: targets, rows: rows ?? [] };
+          return rows ?? targets.length;
         }
 
         if (action.type === "upsert") {
@@ -506,6 +508,7 @@ export function createHandler(options: {
           await Promise.all(
             targets.map((target) => ctx.db.delete(target._id as GenericId<string>)),
           );
+          if (action.captureBefore) return targets.map((target) => mapValues(target, table));
           return targets.length;
         }
 
