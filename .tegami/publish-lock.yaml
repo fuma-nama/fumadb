@@ -1,14 +1,10 @@
 core:changelogs:
-  - content: "---\npackages:\n  npm:fumadb:\n    type: minor\n---\n\n## CLI for Several Libraries\n\n`createCli()` takes several libraries: `createCli({ db: [chat, auth], ... })`. `generate` writes them into one file, and `migrate` migrates each of them.\n"
-    filename: 2026-11-29-cli-libraries.md
-    v: 0.0.0
-  - content: "---\npackages:\n  npm:fumadb:\n    type: minor\n---\n\n## Return the Rows of `updateMany()`\n\n- `updateMany()` returns a query with `forceReturning()`, which resolves to the matched rows after the update. Like `upsert()`, the query is lazy: an `updateMany()` that is never awaited doesn't run.\n- Custom `ORMAdapter` implementations receive `returning` in `updateMany()`, and return the rows as `rows`. With Convex, redeploy your handler.\n"
-    filename: 2026-11-29-update-many-returning.md
+  - content: "---\npackages:\n  npm:fumadb:\n    type: patch\n---\n\n## Conditional Updates on Prisma\n\nWhen Prisma emulates `updateMany().forceReturning()`, it checks the original condition in one bulk update per attempt. A partial match rolls back. FumaDB retries standalone writes. Inside an explicit transaction, the caller receives a conflict and can retry the whole transaction.\n\n## Soft Foreign Keys\n\nParent writes and their cascades run in the same transaction. Child inserts hold the parent reference through commit, and upserts recheck their condition when updating an existing row.\n\n## Reusing a Write Query\n\nAwaiting the same `updateMany()` or `upsert()` query and calling `forceReturning()` on it can no longer execute the write twice. Call `forceReturning()` first if you need the rows.\n\n## Convex Transaction Rollback\n\nRegenerate and deploy the Convex schema and handler before upgrading the client. Convex transactions still span multiple mutations. If another writer changes a document before rollback, rollback reports a conflict and leaves the writes in place.\n"
+    filename: 2026-12-01-conditional-writes.md
     v: 0.0.0
 core:packages:
   - changelogIds:
-      - 2026-11-29-cli-libraries.md
-      - 2026-11-29-update-many-returning.md
+      - 2026-12-01-conditional-writes.md
     id: npm:fumadb
     updated: true
 npm:packages:
