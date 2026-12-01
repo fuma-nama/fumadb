@@ -649,16 +649,23 @@ export function fromKysely(schema: AnySchema, config: KyselyConfig): AbstractQue
     adapter = createSoftForeignKey(schema, {
       ...adapter,
       inTransaction: kysely.isTransaction,
-      async findWriteTargets(table, where) {
+      nativeUpdateReturning: provider !== "mysql",
+      async findWriteTargets(table, where, shared) {
         const name: string = table.names.sql;
         const source =
           provider === "mssql"
-            ? sql.table(name).as<string>(sql`${sql.id(name)} with (updlock)`)
+            ? sql
+                .table(name)
+                .as<string>(
+                  sql`${sql.id(name)} ${shared ? sql`with (holdlock)` : sql`with (updlock)`}`,
+                )
             : name;
         let query: SelectQueryBuilder<any, string, {}> = kysely.selectFrom(source);
         if (where) query = query.where((eb) => buildWhere(where, eb, provider));
-        if (provider !== "sqlite" && provider !== "mssql") query = query.forUpdate();
-        return (await query.select(mapSelect(true, table)).execute()).map((row) =>
+        if (provider !== "sqlite" && provider !== "mssql")
+          query = shared ? query.forShare() : query.forUpdate();
+        const select = shared ? [table.getIdColumn().ormName] : true;
+        return (await query.select(mapSelect(select, table)).execute()).map((row) =>
           decodeResult(row, table),
         );
       },

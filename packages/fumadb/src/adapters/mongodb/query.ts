@@ -341,6 +341,23 @@ export function fromMongoDB(
 
   const orm = createSoftForeignKey(schema, {
     inTransaction: !!session,
+    async lockParents(table, where) {
+      // A snapshot read alone does not conflict with a concurrent parent delete.
+      const parents = db.collection(table.names.mongodb);
+      const marker = `_fumadbLock_${new ObjectId().toHexString()}`;
+      const { modifiedCount } = await parents.updateMany(
+        { $and: [buildWhere(where), { [marker]: { $exists: false } }] },
+        { $set: { [marker]: true } },
+        { session },
+      );
+      if (modifiedCount)
+        await parents.updateMany(
+          { $and: [buildWhere(where), { [marker]: true }] },
+          { $unset: { [marker]: "" } },
+          { session },
+        );
+      return modifiedCount;
+    },
     generateInsertValuesDefault(table, values) {
       const out: Record<string, unknown> = {};
 

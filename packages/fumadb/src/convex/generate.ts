@@ -1,8 +1,18 @@
 import { parseDecimal } from "../utils/parse";
-import { type AnyColumn, type AnySchema, IdColumn } from "../schema/create";
+import { type AnyColumn, type AnySchema, type AnyTable, IdColumn } from "../schema/create";
 
 export interface ConvexConfig {
   type: "convex";
+}
+
+// Keep transaction ownership separate from application fields, including renamed columns.
+export function revisionField(table: AnyTable) {
+  let field = "fumaTransactionRevision";
+  while (
+    Object.values(table.columns).some((col) => col.ormName === field || col.names.convex === field)
+  )
+    field += "_";
+  return field;
 }
 
 function mapColumnToValidator(column: AnyColumn, tableName: string): string {
@@ -63,7 +73,7 @@ export function generateSchema(schema: AnySchema, _config: ConvexConfig): string
 
   for (const table of Object.values(schema.tables)) {
     tableNames.push(table.names.convex);
-    const fields: string[] = [];
+    const fields = [`  ${revisionField(table)}: v.optional(v.string()),`];
     for (const column of Object.values(table.columns)) {
       const validator = mapColumnToValidator(column, table.names.convex);
       fields.push(`  ${column.names.convex}: ${validator},`);

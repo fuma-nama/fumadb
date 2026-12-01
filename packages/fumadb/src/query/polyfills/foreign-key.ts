@@ -3,7 +3,7 @@ import { type Condition, ConditionType } from "../condition-builder";
 import type { ORMAdapter } from "../orm";
 
 export async function checkForeignKeyOnInsert(
-  orm: ORMAdapter,
+  countParents: (table: AnyTable, where: Condition) => Promise<number>,
   key: ForeignKey,
   inserts: Record<string, unknown>[],
 ) {
@@ -62,23 +62,12 @@ export async function checkForeignKeyOnInsert(
   }
 
   if (ifMatchEntry.length === 0) return;
-  const count = await orm.count(key.referencedTable, {
-    where: {
-      type: ConditionType.Or,
-      items: ifMatchEntry,
-    },
+  const count = await countParents(key.referencedTable, {
+    type: ConditionType.Or,
+    items: ifMatchEntry,
   });
 
   if (count < ifMatchEntry.length) errorForeignKey(key);
-}
-
-async function exists(orm: ORMAdapter, table: AnyTable, where: Condition) {
-  const result = await orm.findFirst(table, {
-    select: [table.getIdColumn().ormName],
-    where,
-  });
-
-  return result !== null;
 }
 
 async function foreignKeyOnUpdate(
@@ -86,6 +75,7 @@ async function foreignKeyOnUpdate(
   key: ForeignKey,
   set: Record<string, unknown>,
   targets: Record<string, unknown>[],
+  exists: (table: AnyTable, where: Condition) => Promise<boolean>,
 ) {
   const isAffected: Condition = {
     type: ConditionType.Or,
@@ -123,7 +113,7 @@ async function foreignKeyOnUpdate(
 
   if (isAffected.items.length === 0) return;
   if (key.onUpdate === "RESTRICT") {
-    if (await exists(orm, key.table, isAffected)) errorForeignKey(key);
+    if (await exists(key.table, isAffected)) errorForeignKey(key);
     return;
   }
 
@@ -146,13 +136,21 @@ export function createSoftForeignKey(
   schema: AnySchema,
   {
     inTransaction,
+    nativeUpdateReturning = false,
+    lockParents,
     findWriteTargets,
     generateInsertValuesDefault,
     ...orm
   }: Omit<ORMAdapter, "upsert"> & {
     inTransaction: boolean;
+    nativeUpdateReturning?: boolean;
+    lockParents?: (table: AnyTable, where: Condition) => Promise<number>;
     /** Read and lock the parent rows until the transaction finishes. */
-    findWriteTargets?: (table: AnyTable, where?: Condition) => Promise<Record<string, unknown>[]>;
+    findWriteTargets?: (
+      table: AnyTable,
+      where?: Condition,
+      shared?: boolean,
+    ) => Promise<Record<string, unknown>[]>;
     /**
      * Soft foreign key requires generating default values for insert ahead of time.
      *
@@ -183,6 +181,16 @@ export function createSoftForeignKey(
   const readTargets =
     findWriteTargets ?? ((table, where) => orm.findMany(table, { select: true, where }));
 
+  const countParents =
+    lockParents ?? (async (table, where) => (await readTargets(table, where, true)).length);
+  async function exists(table: AnyTable, where: Condition) {
+    if (findWriteTargets) return (await findWriteTargets(table, where, true)).length > 0;
+    return (await orm.findFirst(table, { select: [table.getIdColumn().ormName], where })) !== null;
+  }
+  async function checkParents(table: AnyTable, values: Record<string, unknown>[]) {
+    for (const key of table.foreignKeys) await checkForeignKeyOnInsert(countParents, key, values);
+  }
+
   return {
     ...orm,
     async updateMany(table, { set, where, returning }) {
@@ -198,7 +206,7 @@ export function createSoftForeignKey(
       const targets = await readTargets(table, where);
       if (targets.length === 0) return { count: 0, rows: [] };
       for (const key of foreignKeys) {
-        await foreignKeyOnUpdate(this, key, set, targets);
+        await foreignKeyOnUpdate(this, key, set, targets, exists);
       }
 
       const id = table.getIdColumn();
@@ -208,53 +216,46 @@ export function createSoftForeignKey(
         operator: "in",
         b: targets.map((row) => row[id.ormName]),
       };
-      const result = await orm.updateMany(table, { set, where: byId });
-      if (!returning) return result;
+      if (!returning || nativeUpdateReturning)
+        return orm.updateMany(table, { set, where: byId, returning });
+      await orm.updateMany(table, { set, where: byId });
       const rows = await readTargets(table, byId);
       return { count: rows.length, rows };
     },
     // ignore original `upsert` so we can re-use our logic
     async upsert(table, v) {
-      const target = await orm.findFirst(table, {
-        select: true,
-        where: v.where,
-      });
-
-      if (target === null) {
-        if (v.returning) return await this.create(table, v.create);
-
-        await this.createMany(table, [v.create]);
-        return;
+      if (!inTransaction) return orm.transaction((tx) => tx.internal.upsert(table, v));
+      const id = table.getIdColumn();
+      const target = await orm.findFirst(table, { select: [id.ormName], where: v.where });
+      if (target) {
+        const byId: Condition = {
+          type: ConditionType.Compare,
+          a: id,
+          operator: "=",
+          b: target[id.ormName],
+        };
+        const updated = await this.updateMany(table, {
+          where: v.where ? { type: ConditionType.And, items: [byId, v.where] } : byId,
+          set: v.update,
+          returning: v.returning,
+        });
+        if (updated.count) return updated.rows?.[0];
       }
-
-      const idColumn = table.getIdColumn();
-      const where: Condition = {
-        type: ConditionType.Compare,
-        a: table.columns[idColumn.ormName],
-        operator: "=",
-        b: target[idColumn.ormName],
-      };
-
-      await this.updateMany(table, {
-        set: v.update,
-        where,
-      });
-
-      // the updated values may be encoded/transformed by the database, always query them again
-      if (v.returning) return (await orm.findFirst(table, { select: true, where })) ?? undefined;
+      if (v.returning) return this.create(table, v.create);
+      await this.createMany(table, [v.create]);
     },
     async create(table, values) {
+      if (table.foreignKeys.length && !inTransaction)
+        return orm.transaction((tx) => tx.internal.create(table, values));
       values = generateInsertValuesDefault(table, values);
-
-      await Promise.all(
-        table.foreignKeys.map((key) => checkForeignKeyOnInsert(this, key, [values])),
-      );
+      await checkParents(table, [values]);
       return orm.create(table, values);
     },
     async createMany(table, values) {
+      if (table.foreignKeys.length && !inTransaction)
+        return orm.transaction((tx) => tx.internal.createMany(table, values));
       values = values.map((value) => generateInsertValuesDefault(table, value));
-
-      await Promise.all(table.foreignKeys.map((key) => checkForeignKeyOnInsert(this, key, values)));
+      await checkParents(table, values);
       return orm.createMany(table, values);
     },
     async deleteMany(table, v) {
@@ -311,7 +312,7 @@ export function createSoftForeignKey(
             set: set as any,
             where: isAffected,
           });
-        } else if (await exists(this, key.table, isAffected)) {
+        } else if (await exists(key.table, isAffected)) {
           errorForeignKey(key);
         }
       }

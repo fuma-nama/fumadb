@@ -5,10 +5,11 @@ import { type Condition, ConditionType } from "../../query/condition-builder";
 import { Increment } from "../../query/increment";
 import { type SimplifyFindOptions, toORM } from "../../query/orm";
 import { checkForeignKeyOnInsert } from "../../query/polyfills/foreign-key";
-import { updateManyAndRead } from "../../query/polyfills/returning";
 import { type AnyColumn, type AnySchema, type AnyTable, Column } from "../../schema";
 import type * as Prisma from "../../shared/prisma";
 import type { PrismaConfig } from ".";
+
+class PartialMatch extends Error {}
 
 /**
  * @param toFieldRef - get the Prisma field reference (`prisma.model.fields.name`) of a column
@@ -153,7 +154,7 @@ function mapResult(result: Record<string, unknown>, table: AnyTable) {
 export function fromPrisma(
   schema: AnySchema,
   config: PrismaConfig & {
-    isTransaction?: boolean;
+    transaction?: { failure?: Error };
   },
 ): AbstractQuery<AnySchema> {
   const {
@@ -161,13 +162,13 @@ export function fromPrisma(
     prisma,
     relationMode = provider === "mongodb" ? "prisma" : "foreign-keys",
     db: internalClient,
-    isTransaction = false,
+    transaction,
   } = config;
 
   // replace index with partial index to ignore null values
   // see https://github.com/prisma/prisma/issues/3387
   async function initMongoDB() {
-    if (!internalClient || isTransaction) return;
+    if (!internalClient || transaction) return;
     const db = internalClient.db();
 
     async function initCollection(table: AnyTable) {
@@ -251,6 +252,43 @@ export function fromPrisma(
     }
 
     return out;
+  }
+
+  const emulatedParents = new Set(
+    relationMode === "prisma"
+      ? Object.values(schema.tables).flatMap((table) =>
+          table.foreignKeys.map((key) => key.referencedTable),
+        )
+      : [],
+  );
+
+  async function countParents(table: AnyTable, where: Condition) {
+    const model = getPrismaModel(table);
+    const filter = buildWhere(where, toFieldRef);
+    if (provider !== "mongodb")
+      return (await model.count({ where: filter, select: { _all: true } }))._all;
+
+    // A MongoDB snapshot read alone can race with a delete of the parent document.
+    const id = table.getIdColumn().names.prisma;
+    const rows = await model.findMany({ where: filter, select: { [id]: true } });
+    if (!rows.length) return 0;
+    const marker = `_fumadbLock_${crypto.randomUUID().replaceAll("-", "")}`;
+    const ids = { $in: rows.map((row) => row[id]) };
+    const update = async (q: object, u: object) => {
+      const result = await prisma.$runCommandRaw({
+        update: table.names.mongodb,
+        updates: [{ q, u, multi: true }],
+      });
+      if (result.ok !== 1 || result.writeErrors?.length)
+        throw new Error("Could not lock foreign key parents.");
+      return result.n;
+    };
+    const count = await update(
+      { _id: ids, [marker]: { $exists: false } },
+      { $set: { [marker]: true } },
+    );
+    await update({ _id: ids, [marker]: true }, { $unset: { [marker]: "" } });
+    return count;
   }
 
   const result: AbstractQuery<AnySchema> = toORM({
@@ -340,6 +378,13 @@ export function fromPrisma(
     async updateMany(table, v) {
       await init;
       const model = getPrismaModel(table);
+      if (
+        !transaction &&
+        provider !== "mongodb" &&
+        emulatedParents.has(table) &&
+        (!v.returning || (supportsUpdateManyAndReturn && model.updateManyAndReturn))
+      )
+        return this.transaction((tx) => tx.internal.updateMany(table, v));
       const where = v.where ? buildWhere(v.where, toFieldRef) : undefined;
 
       if (!v.returning) {
@@ -348,18 +393,47 @@ export function fromPrisma(
       }
 
       // other databases (and older Prisma versions) have no `UPDATE ... RETURNING` for several rows
-      if (!supportsUpdateManyAndReturn || !model.updateManyAndReturn)
-        return updateManyAndRead(this, table, v);
+      if (!supportsUpdateManyAndReturn || !model.updateManyAndReturn) {
+        if (!transaction) {
+          // Only replay the transaction owned by this one operation.
+          for (let attempt = 0; ; attempt++) {
+            try {
+              return await this.transaction((tx) => tx.internal.updateMany(table, v));
+            } catch (error) {
+              if (!(error instanceof PartialMatch) || attempt >= 2) throw error;
+            }
+          }
+        }
+
+        const id = table.getIdColumn().names.prisma;
+        const candidates = await model.findMany({ select: { [id]: true }, where });
+        if (!candidates.length) return { count: 0, rows: [] };
+        const byId = { [id]: { in: candidates.map((row) => row[id]) } };
+        const { count } = await model.updateMany({
+          where: where ? { AND: [byId, where] } : byId,
+          data: mapValues(table, v.set),
+        });
+        if (!count) return { count, rows: [] };
+        if (count !== candidates.length) {
+          // A count alone cannot identify the winning subset. Never commit a partial attempt.
+          transaction.failure = new PartialMatch(
+            "Rows changed during updateMany(). Retry the transaction.",
+          );
+          throw transaction.failure;
+        }
+        const rows = await model.findMany({ where: byId });
+        return { count, rows: rows.map((row) => mapResult(row, table)) };
+      }
 
       const rows = await model.updateManyAndReturn({ where, data: mapValues(table, v.set) });
       return { count: rows.length, rows: rows.map((row) => mapResult(row, table)) };
     },
     async create(table, values) {
       await init;
-      if (relationMode === "prisma") {
-        await Promise.all(
-          table.foreignKeys.map((key) => checkForeignKeyOnInsert(this, key, [values])),
-        );
+      if (relationMode === "prisma" && table.foreignKeys.length) {
+        if (!transaction) return this.transaction((tx) => tx.internal.create(table, values));
+        for (const key of table.foreignKeys)
+          await checkForeignKeyOnInsert(countParents, key, [values]);
       }
 
       values = mapValues(table, values, true);
@@ -374,10 +448,10 @@ export function fromPrisma(
     async createMany(table, values) {
       await init;
       const idField = table.getIdColumn().names.prisma;
-      if (relationMode === "prisma") {
-        await Promise.all(
-          table.foreignKeys.map((key) => checkForeignKeyOnInsert(this, key, values)),
-        );
+      if (relationMode === "prisma" && table.foreignKeys.length) {
+        if (!transaction) return this.transaction((tx) => tx.internal.createMany(table, values));
+        for (const key of table.foreignKeys)
+          await checkForeignKeyOnInsert(countParents, key, values);
       }
 
       values = values.map((value) => mapValues(table, value, true));
@@ -386,6 +460,8 @@ export function fromPrisma(
     },
     async deleteMany(table, v) {
       await init;
+      if (!transaction && provider !== "mongodb" && emulatedParents.has(table))
+        return this.transaction((tx) => tx.internal.deleteMany(table, v));
       const model = getPrismaModel(table);
       const where = v.where ? buildWhere(v.where, toFieldRef) : undefined;
 
@@ -394,6 +470,12 @@ export function fromPrisma(
     },
     async upsert(table, { where, ...v }) {
       await init;
+      const checkReferences = relationMode === "prisma" && table.foreignKeys.length > 0;
+      if (
+        !transaction &&
+        (checkReferences || (provider !== "mongodb" && emulatedParents.has(table)))
+      )
+        return this.transaction((tx) => tx.internal.upsert(table, { where, ...v }));
 
       // Prisma always returns the upserted record
       const result = await getPrismaModel(table).upsert({
@@ -402,21 +484,36 @@ export function fromPrisma(
         update: mapValues(table, v.update),
       });
 
-      if (v.returning) return mapResult(result, table);
+      const row = mapResult(result, table);
+      if (checkReferences) {
+        try {
+          for (const key of table.foreignKeys)
+            await checkForeignKeyOnInsert(countParents, key, [row]);
+        } catch (error) {
+          // The upsert has already written. A caught validation error must still abort it.
+          transaction!.failure = error instanceof Error ? error : new Error(String(error));
+          throw error;
+        }
+      }
+      if (v.returning) return row;
     },
     async transaction(run) {
       // join the current transaction
-      if (isTransaction) return run(result);
+      if (transaction) return run(result);
       await init;
 
-      return prisma.$transaction((tx) =>
-        run(
-          fromPrisma(schema, {
-            ...config,
-            isTransaction: true,
-            prisma: tx,
-          }),
-        ),
+      return prisma.$transaction(
+        async (tx) => {
+          const state: { failure?: Error } = {};
+          const value = await run(
+            fromPrisma(schema, { ...config, prisma: tx, transaction: state }),
+          );
+          if (state.failure) throw state.failure;
+          return value;
+        },
+        relationMode === "prisma" && provider !== "mongodb"
+          ? { isolationLevel: "Serializable" }
+          : undefined,
       );
     },
   });

@@ -5,18 +5,47 @@ import {
   mutationGeneric,
   queryGeneric,
 } from "convex/server";
-import { ConvexError, type GenericId, v } from "convex/values";
+import { compareValues, type Value, ConvexError, type GenericId, v } from "convex/values";
 import { countAlias } from "../query/aggregate";
 import { type Condition, ConditionType, type Operator } from "../query/condition-builder";
 import { isNumericType } from "../utils/parse";
 import { type AnyColumn, type AnySchema, type AnyTable, Column } from "../schema";
 import { deserializeSelect, deserializeWhere } from "./deserialize";
+import { revisionField } from "./generate";
 import { serializedSelect, serializedWhere } from "./serialize";
+
+type Row = Record<string, any>;
+export interface Undo {
+  table: string;
+  before: Row | null;
+  after: Row | null;
+}
+
+function dataFields({ _id, _creationTime, ...fields }: Row) {
+  return fields;
+}
+
+function publicRow(row: Row, revision: string) {
+  if (!(revision in row)) return row;
+  const { [revision]: _revision, ...values } = row;
+  return values;
+}
 
 const mutationArgs = v.object({
   tableName: v.string(),
   secret: v.string(),
+  revision: v.optional(v.string()),
   action: v.union(
+    v.object({
+      type: v.literal("rollback"),
+      changes: v.array(
+        v.object({
+          table: v.string(),
+          before: v.union(v.null(), v.record(v.string(), v.any())),
+          after: v.union(v.null(), v.record(v.string(), v.any())),
+        }),
+      ),
+    }),
     v.object({
       type: v.literal("create"),
       data: v.array(v.record(v.string(), v.any())),
@@ -78,16 +107,6 @@ interface ConvexAggregateOptions {
 }
 
 /**
- * Like the ordering of Convex, a null (or missing field) is smaller than any value
- */
-function compare(a: any, b: any): number {
-  if (a === b) return 0;
-  if (a == null) return -1;
-  if (b == null) return 1;
-  return a < b ? -1 : 1;
-}
-
-/**
  * Aggregate documents into rows keyed by alias, nulls (and missing fields) are skipped like SQL.
  */
 function aggregateRecords(
@@ -140,7 +159,7 @@ function aggregateRecords(
   if (orderBy.length > 0)
     rows.sort((a, b) => {
       for (const { alias, mode } of orderBy) {
-        const result = compare(a[alias], b[alias]);
+        const result = compareValues((a[alias] ?? null) as Value, (b[alias] ?? null) as Value);
         if (result !== 0) return mode === "asc" ? result : -result;
       }
 
@@ -420,21 +439,57 @@ export function createHandler(options: {
       handler: async (ctx, { tableName, action, ...args }) => {
         if (args.secret !== secret) throw new ConvexError("Invalid secret");
 
-        const table = schema.tables[tableName];
-        if (!table) throw new ConvexError(`Unknown table: ${tableName}`);
-        if (action.type === "create") {
-          const ids = await Promise.all(
-            action.data.map((values) => ctx.db.insert(tableName, values)),
-          );
-
-          if (action.returning) {
-            return await Promise.all(ids.map((id) => ctx.db.get(id)));
+        if (action.type === "rollback") {
+          // This whole compensation commits or conflicts as one Convex mutation.
+          for (const { table: name, before, after } of action.changes) {
+            const table = schema.tables[name];
+            if (!table) throw new ConvexError(`Unknown table: ${name}`);
+            const key = table.getIdColumn().ormName;
+            const logicalId = (after ?? before)![key];
+            // Re-inserting a deleted document allocates a new Convex system ID.
+            let current = after && (await ctx.db.get(after._id));
+            if (!current)
+              current = await ctx.db
+                .query(name)
+                .filter((b) => b.eq(b.field(key), logicalId))
+                .unique();
+            if (
+              after
+                ? !current || compareValues(dataFields(current), dataFields(after)) !== 0
+                : current
+            )
+              throw new ConvexError("Transaction rollback conflicted with another write.");
+            if (!before) await ctx.db.delete(current!._id);
+            else if (current) await ctx.db.replace(current._id, dataFields(before));
+            else await ctx.db.insert(name, dataFields(before));
           }
-
           return;
         }
 
-        if (action.type === "update") {
+        const table = schema.tables[tableName];
+        if (!table) throw new ConvexError(`Unknown table: ${tableName}`);
+        const revision = revisionField(table);
+        const changes: Undo[] = [];
+        function finish(value: unknown) {
+          return args.revision ? { value: value ?? null, changes } : value;
+        }
+        if (action.type === "create") {
+          const rows = await Promise.all(
+            action.data.map(async (values) => {
+              const id = await ctx.db.insert(
+                tableName,
+                args.revision ? { ...values, [revision]: args.revision } : values,
+              );
+              if (!action.returning && !args.revision) return;
+              const row = (await ctx.db.get(id))!;
+              if (args.revision) changes.push({ table: tableName, before: null, after: row });
+              return publicRow(row, revision);
+            }),
+          );
+          return finish(action.returning ? rows : undefined);
+        }
+
+        if (action.type === "update" || action.type === "delete") {
           const query = ctx.db.query(tableName);
           const filter = action.where
             ? buildFilter(deserializeWhere(action.where, { schema }))
@@ -449,18 +504,29 @@ export function createHandler(options: {
             targets = await query.collect();
           }
 
-          const mappedValues = mapValues(action.set, table);
-          await Promise.all(
-            targets.map((target) =>
-              ctx.db.patch(target._id, applyIncrements(mappedValues, table, target)),
-            ),
-          );
+          if (action.type === "delete") {
+            await Promise.all(
+              targets.map((target) => ctx.db.delete(target._id as GenericId<string>)),
+            );
+            if (action.captureBefore) return targets.map((target) => mapValues(target, table));
+            if (args.revision)
+              for (const before of targets) changes.push({ table: tableName, before, after: null });
+            return finish(targets.length);
+          }
 
-          const rows = action.returning
-            ? await Promise.all(targets.map((target) => ctx.db.get(target._id)))
-            : undefined;
-          if (action.captureBefore) return { before: targets, rows: rows ?? [] };
-          return rows ?? targets.length;
+          const mappedValues = mapValues(action.set, table);
+          const rows = await Promise.all(
+            targets.map(async (target) => {
+              const patch = applyIncrements(mappedValues, table, target);
+              await ctx.db.patch(target._id, { ...patch, [revision]: args.revision });
+              if (!args.revision && !action.returning) return;
+              const after = { ...target, ...patch, [revision]: args.revision };
+              if (args.revision) changes.push({ table: tableName, before: target, after });
+              if (action.returning) return publicRow(after, revision);
+            }),
+          );
+          if (action.captureBefore) return { before: targets, rows: action.returning ? rows : [] };
+          return finish(action.returning ? rows : targets.length);
         }
 
         if (action.type === "upsert") {
@@ -481,35 +547,21 @@ export function createHandler(options: {
           let id: GenericId<string>;
           if (target) {
             id = target._id as GenericId<string>;
-            await ctx.db.patch(id, applyIncrements(mapValues(action.update, table), table, target));
+            await ctx.db.patch(id, {
+              ...applyIncrements(mapValues(action.update, table), table, target),
+              [revision]: args.revision,
+            });
           } else {
-            id = await ctx.db.insert(tableName, mapValues(action.create, table));
+            id = await ctx.db.insert(tableName, {
+              ...mapValues(action.create, table),
+              ...(args.revision && { [revision]: args.revision }),
+            });
           }
 
-          if (action.returning) return await ctx.db.get(id);
-          return;
-        }
-
-        if (action.type === "delete") {
-          const query = ctx.db.query(tableName);
-          const filter = action.where
-            ? buildFilter(deserializeWhere(action.where, { schema }))
-            : undefined;
-          let targets: Record<string, unknown>[];
-
-          if (filter instanceof DeferredFilter) {
-            targets = (await query.collect()).filter((v) => filter.filter(v));
-          } else if (filter) {
-            targets = await query.filter(filter).collect();
-          } else {
-            targets = await query.collect();
-          }
-
-          await Promise.all(
-            targets.map((target) => ctx.db.delete(target._id as GenericId<string>)),
-          );
-          if (action.captureBefore) return targets.map((target) => mapValues(target, table));
-          return targets.length;
+          if (!action.returning && !args.revision) return;
+          const after = (await ctx.db.get(id))!;
+          if (args.revision) changes.push({ table: tableName, before: target, after });
+          return finish(action.returning ? publicRow(after, revision) : undefined);
         }
 
         throw new ConvexError("Unhandled action type");
@@ -548,7 +600,8 @@ export function createHandler(options: {
             if (offset > 0) records = records.slice(offset);
           }
 
-          return records;
+          const revision = revisionField(table);
+          return records.map((row) => publicRow(row as Row, revision));
         }
 
         const { where } = options;

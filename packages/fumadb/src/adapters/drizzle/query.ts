@@ -710,16 +710,19 @@ export function fromDrizzle(
     adapter = createSoftForeignKey(schema, {
       ...adapter,
       inTransaction: isTransaction,
-      async findWriteTargets(table, where) {
+      nativeUpdateReturning: true,
+      async findWriteTargets(table, where, shared) {
+        const columns = shared ? [table.getIdColumn()] : Object.values(table.columns);
+        const hint = shared ? Drizzle.sql`with (holdlock)` : Drizzle.sql`with (updlock)`;
         const fields = Object.fromEntries(
-          Object.values(table.columns).map((col) => {
+          columns.map((col) => {
             const field = toDrizzleColumn(col);
             return [col.names.drizzle, Drizzle.sql`${field}`.mapWith(field)];
           }),
         );
         const rows = await db
           .select(fields)
-          .from(Drizzle.sql`${toDrizzle(table)} with (updlock)`)
+          .from(Drizzle.sql`${toDrizzle(table)} ${hint}`)
           .where(where ? buildWhere(toDrizzleColumn, where) : undefined);
         return rows.map((row: Record<string, unknown>) => mapQueryResult(table, row));
       },

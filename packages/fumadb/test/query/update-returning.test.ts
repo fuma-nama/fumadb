@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import { fumadb, UniqueConstraintError } from "../../src";
 import { kyselyAdapter } from "../../src/adapters/kysely";
+import { fromPrisma } from "../../src/adapters/prisma/query";
 import { mongoAdapter } from "../../src/adapters/mongodb";
 import { type AbstractQuery, increment } from "../../src/query";
 import { column, idColumn, schema, table } from "../../src/schema";
@@ -109,7 +110,17 @@ async function run(orm: AbstractQuery<typeof v1>) {
   });
   await query;
   await query;
+  await expect(query.forceReturning()).rejects.toThrow("before awaiting");
+
   expect(await get("c")).toMatchObject({ status: "done", downloads: 2 });
+  const returning = orm.updateMany("links", {
+    where: (b) => b("id", "=", "c"),
+    set: { downloads: increment(1) },
+  });
+  const [updated, count] = await Promise.all([returning.forceReturning(), returning]);
+  expect(updated[0]!.downloads).toBe(3);
+  expect(count).toEqual({ count: 1 });
+  expect((await get("c"))!.downloads).toBe(3);
   await orm.updateMany("links", { where: (b) => b("id", "=", "c"), set: { downloads: 1 } });
 
   // the rows of the update, with every column, after the update
@@ -295,6 +306,14 @@ async function run(orm: AbstractQuery<typeof v1>) {
   ).rejects.toBeInstanceOf(UniqueConstraintError);
   expect((await get("a"))!.slug).toBe(winner);
   expect((await orm.findFirst("clicks", { where: (b) => b("id", "=", "1") }))!.slug).toBe(winner);
+  // A new reference and a RESTRICT delete cannot both commit.
+  const outcomes = await Promise.allSettled([
+    orm.create("clicks", { id: "new-click", slug: "c", hits: 0 }),
+    orm.deleteMany("links", { where: (b) => b("slug", "=", "c") }),
+  ]);
+  expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
+  const child = await orm.findFirst("clicks", { where: (b) => b("id", "=", "new-click") });
+  expect(Boolean(await get("c"))).toBe(Boolean(child));
 }
 
 test.each(kyselyTests)(
@@ -333,7 +352,21 @@ test.each(kyselyTests.filter((item) => ["postgresql", "mysql", "sqlite"].include
     const migrator = await client.createMigrator();
     await migrator.migrateToLatest().then((res) => res.execute());
 
-    await run(client.orm("1.0.0"));
+    const orm = client.orm("1.0.0");
+    await run(orm);
+    const claim = () =>
+      orm
+        .upsert("clicks", {
+          where: (b) => b.and(b("id", "=", "1"), b("hits", "=", 0)),
+          update: { hits: increment(1) },
+          create: { id: "second", slug: "b", hits: 0 },
+        })
+        .forceReturning();
+    const rows = await Promise.all([claim(), claim()]);
+    expect(rows.map((row) => [row.id, row.hits]).sort()).toEqual([
+      ["1", 1],
+      ["second", 0],
+    ]);
   },
 );
 
@@ -369,3 +402,58 @@ test("updateMany forceReturning mongodb", { timeout: Infinity }, async () => {
   await run(instance.orm("1.0.0"));
   await mongodb.close();
 });
+
+test.each([false, true])(
+  "Prisma partial bulk match rolls back (caller transaction: %s)",
+  async (outer) => {
+    let committed = 0;
+    let attempts = 0;
+    let writes = 0;
+    const prisma = {
+      links: {},
+      async $transaction(run: (tx: unknown) => Promise<unknown>) {
+        const staleRead = ++attempts === 1;
+        let pending = committed;
+        const value = await run({
+          links: {
+            findMany: async ({ select }: { select?: object }) =>
+              select
+                ? staleRead
+                  ? [{ id: "a" }, { id: "b" }]
+                  : [{ id: "a" }]
+                : [{ id: "a", downloads: pending }],
+            updateMany: async ({ where }: { where: { AND: unknown[] } }) => {
+              expect(where.AND).toContainEqual({ status: "ready" });
+              writes++;
+              pending++;
+              return { count: 1 };
+            },
+          },
+        });
+        committed = pending;
+        return value;
+      },
+    };
+    const orm = fromPrisma(v1, { provider: "mysql", prisma: prisma as never });
+    const update = (tx: typeof orm) =>
+      tx
+        .updateMany("links", {
+          where: (b) => b("status", "=", "ready"),
+          set: { downloads: increment(1) },
+        })
+        .forceReturning();
+    if (outer) {
+      await expect(
+        orm.transaction(async (tx) => {
+          await expect(update(tx)).rejects.toThrow("Retry the transaction");
+        }),
+      ).rejects.toThrow("Retry the transaction");
+      expect(committed).toBe(0);
+      expect(writes).toBe(1);
+    } else {
+      expect(await update(orm)).toEqual([{ id: "a", downloads: 1 }]);
+      expect(committed).toBe(1);
+      expect(writes).toBe(2);
+    }
+  },
+);

@@ -64,7 +64,11 @@ export type PrismaClient = Record<
     }) => Promise<Record<string, unknown>[]>;
   }
 > & {
-  $transaction: <T>(v: (tx: PrismaClient) => T | Promise<T>) => Promise<T>;
+  $runCommandRaw: (command: object) => Promise<{ ok: number; n: number; writeErrors?: unknown[] }>;
+  $transaction: <T>(
+    v: (tx: PrismaClient) => T | Promise<T>,
+    options?: { isolationLevel: "Serializable" },
+  ) => Promise<T>;
 };
 
 export type OrderBy = {

@@ -40,21 +40,30 @@ export interface UpdateManyResult extends BatchResult {
  *
  * It's lazy so that the adapters know how it will be consumed, and can obtain the rows from the write itself.
  */
-function createLazyQuery<T, Returned>(
-  execute: () => Promise<T>,
-  executeReturning: () => Promise<Returned>,
+function createLazyQuery<Result, T, Returned>(
+  execute: (returning: boolean) => Promise<Result>,
+  value: (result: Result) => T,
+  rows: (result: Result) => Returned,
 ) {
-  let executed: Promise<T> | undefined;
-  let executedReturning: Promise<Returned> | undefined;
-
-  const run = () => (executed ??= execute());
+  let result: Promise<Result> | undefined;
+  let returning = false;
+  const run = () => (result ??= execute(returning));
+  const plain = () => run().then(value);
 
   return {
-    then: ((onfulfilled, onrejected) => run().then(onfulfilled, onrejected)) as Promise<T>["then"],
-    catch: ((onrejected) => run().catch(onrejected)) as Promise<T>["catch"],
-    finally: ((onfinally) => run().finally(onfinally)) as Promise<T>["finally"],
+    then: ((onfulfilled, onrejected) =>
+      plain().then(onfulfilled, onrejected)) as Promise<T>["then"],
+    catch: ((onrejected) => plain().catch(onrejected)) as Promise<T>["catch"],
+    finally: ((onfinally) => plain().finally(onfinally)) as Promise<T>["finally"],
     [Symbol.toStringTag]: "Promise" as const,
-    forceReturning: () => (executedReturning ??= executeReturning()),
+    forceReturning() {
+      if (result && !returning)
+        return Promise.reject(
+          new Error("[FumaDB] Call forceReturning() before awaiting the write."),
+        );
+      returning = true;
+      return run().then(rows);
+    },
   };
 }
 
@@ -283,14 +292,14 @@ export function toORM<S extends AnySchema>(adapter: ORMAdapter): AbstractQuery<S
 
       // the query is lazy, so that `forceReturning()` can be handled by adapters natively
       return createLazyQuery(
-        () => run(false).then(() => undefined),
-        () =>
-          run(true).then((result) => {
-            if (result === undefined)
-              throw new Error("[FumaDB] the database adapter didn't return the upserted row.");
+        run,
+        () => undefined,
+        (result) => {
+          if (result === undefined)
+            throw new Error("[FumaDB] the database adapter didn't return the upserted row.");
 
-            return result;
-          }),
+          return result;
+        },
       );
     },
     async create(name, values) {
@@ -342,9 +351,9 @@ export function toORM<S extends AnySchema>(adapter: ORMAdapter): AbstractQuery<S
       }
 
       return createLazyQuery(
-        () => run(false).then(({ count }) => ({ count })),
-        async () => {
-          const { rows } = await run(true);
+        run,
+        ({ count }) => ({ count }),
+        ({ rows }) => {
           if (rows === undefined)
             throw new Error("[FumaDB] the database adapter didn't return the updated rows.");
 

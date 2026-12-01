@@ -3,7 +3,7 @@ import { createHandler } from "../../src/convex";
 import { fromConvex } from "../../src/convex/query";
 import { column, idColumn, schema, table } from "../../src/schema";
 
-test("Convex checks the guard and captures rollback values in the same mutation", async () => {
+function setup() {
   const v1 = schema({
     version: "1.0.0",
     tables: {
@@ -19,16 +19,18 @@ test("Convex checks the guard and captures rollback values in the same mutation"
   ]);
   const db = {
     query: () => ({
-      filter: (predicate: (b: unknown) => boolean) => ({
-        collect: async () =>
-          [...docs.values()].filter((row) =>
-            predicate({
-              field: (key: keyof typeof row) => row[key],
-              eq: (a: unknown, b: unknown) => a === b,
-            }),
-          ),
-      }),
+      filter: (predicate: (b: unknown) => boolean) => {
+        const rows = [...docs.values()].filter((row) =>
+          predicate({
+            field: (key: keyof typeof row) => row[key],
+            eq: (a: unknown, b: unknown) => a === b,
+          }),
+        );
+        return { collect: () => rows, unique: () => rows[0] ?? null, first: () => rows[0] ?? null };
+      },
     }),
+    replace: (id: string, data: { id: string; status: string }) =>
+      docs.set(id, { ...data, _id: id }),
     patch: (id: string, set: { status: string }) => docs.set(id, { ...docs.get(id)!, ...set }),
     get: (id: string) => docs.get(id),
     delete: (id: string) => docs.delete(id),
@@ -47,6 +49,11 @@ test("Convex checks the guard and captures rollback values in the same mutation"
     } as any,
   });
 
+  return { docs, orm };
+}
+
+test("Convex checks the guard and captures rollback values in the same mutation", async () => {
+  const { docs, orm } = setup();
   await expect(
     orm.transaction(async (tx) => {
       const claim = () =>
@@ -70,3 +77,25 @@ test("Convex checks the guard and captures rollback values in the same mutation"
   expect(docs.get("a")?.status).toBe("ready");
   expect(docs.get("b")?.status).toBe("busy");
 });
+
+test.each(["claimed", "another writer"])(
+  "rollback preserves a subsequent write of %s",
+  async (status) => {
+    const { docs, orm } = setup();
+    await expect(
+      orm.transaction(async (tx) => {
+        const result = await tx
+          .upsert("links", {
+            where: (b) => b("id", "=", "a"),
+            update: { status: "claimed" },
+            create: { id: "a", status: "new" },
+          })
+          .forceReturning();
+        expect(result.status).toBe("claimed");
+        await orm.updateMany("links", { where: (b) => b("id", "=", "a"), set: { status } });
+        throw new Error("rollback");
+      }),
+    ).rejects.toThrow("conflicted");
+    expect(docs.get("a")?.status).toBe(status);
+  },
+);
